@@ -118,6 +118,53 @@ std::string WeatherJsonFirst(cJSON *object, const char *first, const char *secon
     return value;
 }
 
+// 新版天气 API v1：取嵌套对象里的数值字段，例如 temperature.value / temperatureMax.value
+static std::string WeatherJsonNestedValue(cJSON *object, const char *parent, const char *child) {
+    if (!object) return "";
+    cJSON *p = cJSON_GetObjectItem(object, parent);
+    if (cJSON_IsObject(p)) {
+        std::string v = WeatherJsonString(p, child);
+        if (!v.empty()) return v;
+    }
+    // 兼容平铺字段（旧结构）
+    return WeatherJsonString(object, child);
+}
+
+// 新版相对湿度是 0~1 的小数，转成 0~100 的整数百分比字符串
+static std::string WeatherJsonHumidityPercent(cJSON *object, const char *key) {
+    cJSON *item = object ? cJSON_GetObjectItem(object, key) : nullptr;
+    if (!item) return "";
+    if (cJSON_IsNumber(item)) {
+        double h = item->valuedouble;
+        if (h > 1.0) {
+            // 已经是百分比（旧结构）
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%d", (int)(h + 0.5));
+            return buf;
+        }
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d", (int)(h * 100.0 + 0.5));
+        return buf;
+    }
+    return WeatherJsonString(object, key);
+}
+
+// 从 ISO8601 时间字符串（如 "2026-12-29T16:00Z"）取 "YYYY-MM-DD" 或 "HH:MM"
+static std::string WeatherJsonIsoDate(cJSON *object, const char *key, bool time_only) {
+    std::string s = WeatherJsonString(object, key);
+    if (s.empty()) return "";
+    if (time_only) {
+        // 取 "THH:MM" 中的 HH:MM
+        size_t t = s.find('T');
+        if (t != std::string::npos && t + 6 <= s.size()) {
+            return s.substr(t + 1, 5);
+        }
+        return s;
+    }
+    // 取前 10 个字符 YYYY-MM-DD
+    return s.size() >= 10 ? s.substr(0, 10) : s;
+}
+
 std::string WeatherBoardDateText(int day_offset) {
     time_t now = time(nullptr);
     struct tm local = {};
@@ -527,8 +574,8 @@ bool WeatherManager::update() {
     bool now_ok = false;
     char now_url[512];
     snprintf(now_url, sizeof(now_url),
-             "https://%s/v7/weather/now?location=%.2f,%.2f&lang=zh&unit=m",
-             api_host_.c_str(), lon, lat);
+             "https://%s/weather/v1/current/%.2f/%.2f?lang=zh",
+             api_host_.c_str(), lat, lon);
     const char *now_json = httpGetJson("now", now_url, 15000);
     if (now_json && parseWeatherJson(now_json)) {
         latest_data_.city = city_name;
@@ -554,16 +601,22 @@ bool WeatherManager::update() {
 
     char daily_url[512];
     snprintf(daily_url, sizeof(daily_url),
-             "https://%s/v7/weather/7d?location=%.2f,%.2f&lang=zh&unit=m",
-             api_host_.c_str(), lon, lat);
+             "https://%s/weather/v1/daily/%.2f/%.2f?lang=zh&days=7",
+             api_host_.c_str(), lat, lon);
     const char *daily_json = httpGetJson("daily", daily_url, 15000);
     if (daily_json) {
         cJSON *root = cJSON_Parse(daily_json);
         if (root) {
+            // 新版 v1 接口成功返回不含 "code":"200" 字段，改用 errcode/status 判断：
+            // 有 "code" 且非 "200" 视为失败；新版用顶层 error 对象表示失败。
+            cJSON *error_obj = cJSON_GetObjectItem(root, "error");
             cJSON *code = cJSON_GetObjectItem(root, "code");
-            if (cJSON_IsString(code) && code->valuestring &&
-                strcmp(code->valuestring, "200") == 0) {
-                cJSON *daily = cJSON_GetObjectItem(root, "daily");
+            bool has_error = cJSON_IsObject(error_obj) ||
+                             (cJSON_IsString(code) && code->valuestring &&
+                              strcmp(code->valuestring, "200") != 0);
+            if (!has_error) {
+                cJSON *daily = cJSON_GetObjectItem(root, "days");
+                if (!cJSON_IsArray(daily)) daily = cJSON_GetObjectItem(root, "daily");
                 if (cJSON_IsArray(daily)) {
                     int count = cJSON_GetArraySize(daily);
                     if (count > kWeatherForecastDays) count = kWeatherForecastDays;
@@ -574,16 +627,44 @@ bool WeatherManager::update() {
                         cJSON *item = cJSON_GetArrayItem(daily, i);
                         if (!cJSON_IsObject(item)) continue;
                         WeatherForecastDay &day = parsed[parsed_count];
-                        day.date = WeatherJsonString(item, "fxDate");
-                        day.text = WeatherJsonString(item, "textDay");
-                        day.icon = WeatherJsonString(item, "iconDay");
-                        day.temp_max = WeatherJsonString(item, "tempMax");
-                        day.temp_min = WeatherJsonString(item, "tempMin");
-                        day.humidity = WeatherJsonString(item, "humidity");
-                        day.wind_dir = WeatherJsonString(item, "windDirDay");
-                        day.wind_scale = WeatherJsonString(item, "windScaleDay");
-                        day.sunrise = WeatherJsonString(item, "sunrise");
-                        day.sunset = WeatherJsonString(item, "sunset");
+                        // 日期：新版 forecastStartTime（ISO），旧版 fxDate
+                        day.date = WeatherJsonIsoDate(item, "forecastStartTime", false);
+                        if (day.date.empty()) day.date = WeatherJsonString(item, "fxDate");
+                        // 白天天气现象：新版 daytime.condition.text，旧版 textDay
+                        cJSON *daytime = cJSON_GetObjectItem(item, "daytime");
+                        if (cJSON_IsObject(daytime)) {
+                            cJSON *day_cond = cJSON_GetObjectItem(daytime, "condition");
+                            day.text = WeatherJsonString(day_cond, "text");
+                            day.icon = WeatherJsonString(day_cond, "code");
+                            cJSON *dw = cJSON_GetObjectItem(daytime, "wind");
+                            if (cJSON_IsObject(dw)) {
+                                cJSON *dd = cJSON_GetObjectItem(dw, "direction");
+                                day.wind_dir = WeatherJsonString(dd, "compass");
+                                day.wind_scale = WeatherJsonString(dw, "scale");
+                            }
+                            day.humidity = WeatherJsonHumidityPercent(daytime, "humidity");
+                        } else {
+                            day.text = WeatherJsonString(item, "textDay");
+                            day.icon = WeatherJsonString(item, "iconDay");
+                            day.wind_dir = WeatherJsonString(item, "windDirDay");
+                            day.wind_scale = WeatherJsonString(item, "windScaleDay");
+                            day.humidity = WeatherJsonString(item, "humidity");
+                        }
+                        // 温度：新版 temperatureMax/Min.value，旧版 tempMax/tempMin
+                        day.temp_max = WeatherJsonNestedValue(item, "temperatureMax", "value");
+                        if (day.temp_max.empty()) day.temp_max = WeatherJsonString(item, "tempMax");
+                        day.temp_min = WeatherJsonNestedValue(item, "temperatureMin", "value");
+                        if (day.temp_min.empty()) day.temp_min = WeatherJsonString(item, "tempMin");
+                        // 日出日落：新版 astro.sunrise/sunset（ISO），旧版 sunrise/sunset
+                        cJSON *astro = cJSON_GetObjectItem(item, "astro");
+                        if (cJSON_IsObject(astro)) {
+                            day.sunrise = WeatherJsonIsoDate(astro, "sunrise", true);
+                            day.sunset = WeatherJsonIsoDate(astro, "sunset", true);
+                        } else {
+                            day.sunrise = WeatherJsonString(item, "sunrise");
+                            day.sunset = WeatherJsonString(item, "sunset");
+                        }
+                        // 温度值可能带小数，取整显示更美观（保留原样即可，UI 会处理）
                         day.valid = !day.date.empty() &&
                                     (!day.text.empty() || !day.temp_max.empty() ||
                                      !day.temp_min.empty());
@@ -609,7 +690,7 @@ bool WeatherManager::update() {
                 }
             } else {
                 const char *api_code = (cJSON_IsString(code) && code->valuestring)
-                                           ? code->valuestring : "null";
+                                           ? code->valuestring : "error";
                 ESP_LOGW(TAG, "和风预报返回 code=%s", api_code);
             }
             cJSON_Delete(root);
@@ -704,31 +785,51 @@ bool WeatherManager::parseWeatherJson(const char* json_data) {
         return false;
     }
     bool ok = false;
+    // 新版 v1：成功时无 code 字段、有 condition/temperature；旧版：code=="200"、有 now
+    cJSON *error_obj = cJSON_GetObjectItem(root, "error");
     cJSON *code = cJSON_GetObjectItem(root, "code");
-    if (cJSON_IsString(code) && code->valuestring &&
-        strcmp(code->valuestring, "200") == 0) {
-        cJSON *now = cJSON_GetObjectItem(root, "now");
-        if (cJSON_IsObject(now)) {
-            std::string temp = WeatherJsonString(now, "temp");
-            std::string text = WeatherJsonString(now, "text");
-            std::string icon = WeatherJsonString(now, "icon");
-            std::string humidity = WeatherJsonString(now, "humidity");
-            if (!temp.empty() && !text.empty()) {
-                latest_data_.temp = std::move(temp);
-                latest_data_.text = std::move(text);
-                latest_data_.icon = std::move(icon);
-                latest_data_.humidity = std::move(humidity);
-                latest_data_.valid = true;
-                ok = true;
-                ESP_LOGI(TAG, "和风实时天气: %s %s°C 湿度%s%%",
-                         latest_data_.text.c_str(), latest_data_.temp.c_str(),
-                         latest_data_.humidity.c_str());
+    bool legacy_success = (cJSON_IsString(code) && code->valuestring &&
+                           strcmp(code->valuestring, "200") == 0);
+    if (!cJSON_IsObject(error_obj) &&
+        (legacy_success || cJSON_IsObject(cJSON_GetObjectItem(root, "condition")))) {
+        // 新版结构：condition.text / temperature.value / humidity(0~1)
+        cJSON *condition = cJSON_GetObjectItem(root, "condition");
+        std::string text = WeatherJsonString(condition, "text");
+        std::string temp = WeatherJsonNestedValue(root, "temperature", "value");
+        std::string icon;
+        if (cJSON_IsObject(condition)) {
+            icon = WeatherJsonString(condition, "code");
+        }
+        std::string humidity = WeatherJsonHumidityPercent(root, "humidity");
+        if (text.empty()) {
+            // 旧版结构兜底
+            cJSON *now = cJSON_GetObjectItem(root, "now");
+            if (cJSON_IsObject(now)) {
+                text = WeatherJsonString(now, "text");
+                temp = WeatherJsonString(now, "temp");
+                icon = WeatherJsonString(now, "icon");
+                humidity = WeatherJsonString(now, "humidity");
             }
         }
+        if (!temp.empty() && !text.empty()) {
+            latest_data_.temp = std::move(temp);
+            latest_data_.text = std::move(text);
+            latest_data_.icon = std::move(icon);
+            latest_data_.humidity = std::move(humidity);
+            latest_data_.valid = true;
+            ok = true;
+            ESP_LOGI(TAG, "和风实时天气: %s %s°C 湿度%s%%",
+                     latest_data_.text.c_str(), latest_data_.temp.c_str(),
+                     latest_data_.humidity.c_str());
+        }
     } else {
-        const char *api_code = (cJSON_IsString(code) && code->valuestring)
-                                   ? code->valuestring : "null";
-        ESP_LOGW(TAG, "和风实时天气返回 code=%s", api_code);
+        if (cJSON_IsObject(error_obj)) {
+            ESP_LOGW(TAG, "和风实时天气返回 error=%s", "see log");
+        } else {
+            const char *api_code = (cJSON_IsString(code) && code->valuestring)
+                                       ? code->valuestring : "null";
+            ESP_LOGW(TAG, "和风实时天气返回 code=%s", api_code);
+        }
     }
     cJSON_Delete(root);
     return ok;
